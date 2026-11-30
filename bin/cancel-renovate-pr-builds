@@ -1,0 +1,191 @@
+#!/usr/bin/env ruby
+
+require 'json'
+require 'open3'
+require 'optparse'
+require 'thread'
+require_relative '../lib/logger'
+
+options = { org: 'specmatic', repositories: [], dry_run: false, yes: false, threads: 4 }
+
+OptionParser.new do |opts|
+  opts.banner = "Usage: #{File.basename(__FILE__)} [options]"
+  opts.on('--org ORG', 'Organization to scan (default: specmatic)') { |value| options[:org] = value }
+  opts.on('--repo OWNER/REPO', 'Scan this repository; repeat to scan several') { |value| options[:repositories] << value }
+  opts.on('--threads COUNT', Integer, 'Maximum parallel requests (default: 4, max: 16)') { |value| options[:threads] = value }
+  opts.on('--dry-run', 'List matching queued runs without cancelling them') { options[:dry_run] = true }
+  opts.on('-y', '--yes', 'Cancel matching runs without prompting') { options[:yes] = true }
+  opts.on('-h', '--help', 'Print help') do
+    puts opts
+    exit
+  end
+end.parse!
+
+unless options[:org].match?(/\A[A-Za-z0-9-]+\z/)
+  error "Invalid organization: #{options[:org]}"
+  exit 2
+end
+
+unless (1..16).cover?(options[:threads])
+  error '--threads must be between 1 and 16.'
+  exit 2
+end
+
+invalid_repositories = options[:repositories].reject { |repo| repo.match?(/\A[^\/\s]+\/[^\/\s]+\z/) }
+if invalid_repositories.any?
+  error "Invalid repository name(s): #{invalid_repositories.join(', ')}"
+  exit 2
+end
+
+def gh_api_pages(path, collection: nil)
+  output, errors, status = Open3.capture3('gh', 'api', '--paginate', '--slurp', path)
+  unless status.success?
+    raise "gh api #{path} failed: #{errors.strip}"
+  end
+
+  pages = JSON.parse(output)
+  return pages.flatten unless collection
+
+  pages.flat_map { |page| page.fetch(collection, []) }
+end
+
+def parallel_map(items, worker_count)
+  return [[], []] if items.empty?
+
+  queue = Queue.new
+  items.each_with_index { |item, index| queue << [index, item] }
+  [worker_count, items.length].min.times { queue << nil }
+
+  results = Array.new(items.length)
+  errors = []
+  errors_lock = Mutex.new
+  workers = [worker_count, items.length].min.times.map do
+    Thread.new do
+      loop do
+        job = queue.pop
+        break unless job
+
+        index, item = job
+        begin
+          results[index] = yield(item)
+        rescue StandardError => e
+          errors_lock.synchronize { errors << [item, e] }
+        end
+      end
+    end
+  end
+  workers.each(&:join)
+
+  [results, errors]
+end
+
+def is_renovate_pull_request?(pull_request)
+  renovate_branch = pull_request.dig('head', 'ref').to_s.start_with?('renovate/')
+  renovate_label = pull_request.fetch('labels', []).any? { |label| label['name'].casecmp?('renovate') }
+
+  renovate_branch || renovate_label
+end
+
+def queued_runs_for_pull_request(runs, pull_request)
+  pull_request_number = pull_request.fetch('number')
+  head_branch = pull_request.dig('head', 'ref')
+
+  runs.select do |run|
+    next false unless run['status'] == 'queued'
+    next false unless %w[pull_request pull_request_target].include?(run['event'])
+
+    linked_pull_requests = run.fetch('pull_requests', [])
+    if linked_pull_requests.any?
+      linked_pull_requests.any? { |linked_pr| linked_pr['number'].to_i == pull_request_number }
+    else
+      run['head_branch'] == head_branch
+    end
+  end
+end
+
+begin
+  repositories = options[:repositories]
+  if repositories.empty?
+    repositories = gh_api_pages("/orgs/#{options[:org]}/repos?type=private&per_page=100")
+      .select { |repo| repo['private'] && !repo['archived'] && !repo['disabled'] }
+      .map { |repo| repo.fetch('full_name') }
+    info "Scanning #{repositories.length} private #{options[:org]} repositories with up to #{options[:threads]} workers."
+  end
+
+  scan_results, scan_errors = parallel_map(repositories, options[:threads]) do |repository|
+    pull_requests = gh_api_pages("/repos/#{repository}/pulls?state=open&per_page=100")
+    renovate_pull_requests = pull_requests.select { |pull_request| is_renovate_pull_request?(pull_request) }
+    next [] if renovate_pull_requests.empty?
+
+    runs = gh_api_pages("/repos/#{repository}/actions/runs?status=queued&per_page=100", collection: 'workflow_runs')
+    renovate_pull_requests.flat_map do |pull_request|
+      queued_runs_for_pull_request(runs, pull_request).map do |run|
+        {
+          repository: repository,
+          pull_request: pull_request.fetch('number'),
+          title: pull_request.fetch('title'),
+          run_id: run.fetch('id'),
+          workflow: run['name'] || run['path'] || 'workflow',
+          branch: run['head_branch'],
+          url: run['html_url'],
+        }
+      end
+    end
+  end
+
+  if scan_errors.any?
+    scan_errors.each { |repository, exception| error "Could not scan #{repository}: #{exception.message}" }
+    error 'Scan incomplete; no runs were cancelled.'
+    exit 1
+  end
+
+  candidates = scan_results.flatten.uniq { |candidate| [candidate[:repository], candidate[:run_id]] }
+  if candidates.empty?
+    info 'No queued workflow runs found for open Renovate pull requests.'
+    exit
+  end
+
+  candidates.each do |candidate|
+    puts "#{candidate[:repository]} PR ##{candidate[:pull_request]} #{candidate[:title]}"
+    puts "  #{candidate[:workflow]} run #{candidate[:run_id]} (#{candidate[:branch]}) #{candidate[:url]}"
+  end
+
+  if options[:dry_run]
+    info "Dry run: #{candidates.length} queued run(s) would be cancelled."
+    exit
+  end
+
+  unless options[:yes]
+    unless $stdin.tty?
+      error 'Refusing to cancel without a terminal prompt. Re-run with --yes or use --dry-run.'
+      exit 2
+    end
+
+    print "Cancel these #{candidates.length} queued run(s)? [y/N] "
+    answer = $stdin.gets.to_s.strip.downcase
+    unless %w[y yes].include?(answer)
+      warn 'Cancelled by user; no workflow runs were changed.'
+      exit
+    end
+  end
+
+  cancelled, cancel_errors = parallel_map(candidates, options[:threads]) do |candidate|
+    path = "/repos/#{candidate[:repository]}/actions/runs/#{candidate[:run_id]}/cancel"
+    _output, errors, status = Open3.capture3('gh', 'api', '--method', 'POST', path)
+    raise errors.strip unless status.success?
+
+    true
+  end
+
+  cancelled.each_with_index do |was_cancelled, index|
+    candidate = candidates[index]
+    info "Cancelled #{candidate[:repository]} workflow run #{candidate[:run_id]}." if was_cancelled
+  end
+  if cancel_errors.any?
+    cancel_errors.each { |candidate, exception| error "Failed to cancel #{candidate[:repository]} run #{candidate[:run_id]}: #{exception.message}" }
+    exit 1
+  end
+rescue StandardError => e
+  error "#{e.class}: #{e.message}"
+  exit 1
+end
