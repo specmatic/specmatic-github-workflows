@@ -45,11 +45,13 @@ runs:
       run: |
         echo "Cleaning the repository... (git clean -fddx)"
         git clean -fddx
+        
         echo "Clean specmatic from caches"
-
         mkdir -p ~/.gradle/caches
         find ~/.gradle/caches -path "*/io.specmatic.*" -exec rm -rfv {} +
+        find ~/.gradle/caches -path "*/io.specmatic" -exec rm -rfv {} +
         rm -rf ~/.m2/repository/io/specmatic/
+        
         echo "Running Gradle task..."
         ./gradlew --no-daemon ${{ inputs.runner-label == 'self-hosted-mac' && github.ref == 'refs/heads/main' && 'check' || 'test koverXmlReport' }} ${{ inputs.runner-label == 'self-hosted-windows' && '--max-workers=2' || '' }} ${{ inputs.gradle-extra-args }}
 
